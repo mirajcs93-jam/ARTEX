@@ -33,7 +33,6 @@ import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import {
-  downloadFile,
   WorkspaceImagePreview,
   WorkspaceNoPreview,
   WorkspaceTailPreview,
@@ -58,50 +57,52 @@ function sheetView(file: WorkspaceFile): "image" | "text" | "tail" | "none" {
 }
 
 export default function WorkspacePage() {
-  const [path, navigateTo] = useQueryState("path", "");
-  const [state, dispatch] = React.useReducer(workspacePageReducer, path, (initialPath) => ({
+  const [urlPath, setUrlPath] = useQueryState("path", "");
+  const [state, dispatch] = React.useReducer(workspacePageReducer, urlPath, (initialPath) => ({
     ...initialWorkspacePageState,
     path: initialPath,
   }));
-  // Hide old rows immediately when browser navigation changes the URL.
-  const directory = state.path === path ? state.directory : null;
-  const entries = directory?.status === "ready" ? directory.entries : [];
-  const loading = !directory || directory.status === "loading";
-  const refresh = () => dispatch({ type: "refreshDirectory", path });
+  React.useEffect(() => {
+    dispatch({ type: "pathChanged", path: urlPath });
+  }, [urlPath]);
+  const path = urlPath;
+  const navigateTo = React.useCallback(
+    (nextPath: string) => {
+      setUrlPath(nextPath);
+      dispatch({ type: "pathChanged", path: nextPath });
+    },
+    [setUrlPath],
+  );
+  const { list } = state;
+  const { items: entries } = list;
+  // Counts as loading until the first listing settles (the list starts out idle).
+  const loading = list.loading || !list.loaded;
   const { editor: edit, mkdir } = state;
   const uploadRef = React.useRef<HTMLInputElement>(null);
-  const pendingRead = React.useRef<AbortController | null>(null);
 
-  React.useEffect(() => {
-    dispatch({ type: "pathChanged", path });
-    return () => pendingRead.current?.abort();
-  }, [path]);
-
-  React.useEffect(() => {
-    if (directory?.status !== "loading") return;
-    const controller = new AbortController();
-    const { signal } = controller;
+  const loadSequence = React.useRef(0);
+  const load = React.useCallback((p: string) => {
+    const sequence = ++loadSequence.current;
+    dispatch({ type: "list/loadStarted" });
     api
-      .workspaceList(path, signal)
-      .then(({ entries }) => {
-        if (!signal.aborted) dispatch({ type: "directoryLoaded", request: directory, entries });
+      .workspaceList(p)
+      .then((r) => {
+        if (sequence === loadSequence.current) {
+          dispatch({ type: "directoryLoaded", path: r.path, entries: r.entries });
+        }
       })
-      .catch((err) => {
-        if (!signal.aborted) dispatch({ type: "directoryFailed", request: directory, error: (err as Error).message });
+      .catch((e) => toast.error(t("Failed to read directory: {error}", { error: (e as Error).message })))
+      .finally(() => {
+        if (sequence === loadSequence.current) dispatch({ type: "list/loadFinished" });
       });
-    return () => controller.abort();
-  }, [directory, path]);
+  }, []);
 
-  const hasPendingChanges = Boolean(edit?.dirty || edit?.saving);
   React.useEffect(() => {
-    if (!hasPendingChanges) return;
-    const warn = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-      event.returnValue = true;
+    load(path);
+    return () => {
+      loadSequence.current++;
     };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [hasPendingChanges]);
+  }, [load, path]);
 
   const crumbs = React.useMemo(() => {
     const parts = path ? path.split("/") : [];
@@ -115,47 +116,30 @@ export default function WorkspacePage() {
   }, [path]);
 
   const openFile = (e: WorkspaceEntry) => {
-    pendingRead.current?.abort();
     // An image skips /workspace/read, which would read up to 2 MiB only to report it as binary.
     if (workspaceImageType(e.path)) {
       dispatch({ type: "fileOpened", file: { path: e.path, size: e.size, binary: true } });
       return;
     }
-    const controller = new AbortController();
-    pendingRead.current = controller;
     api
-      .workspaceRead(e.path, controller.signal)
-      .then((file) => {
-        if (!controller.signal.aborted) dispatch({ type: "fileOpened", file });
-      })
-      .catch((err) => {
-        if (!controller.signal.aborted)
-          toast.error(t("Failed to open file: {error}", { error: (err as Error).message }));
-      });
-  };
-
-  const closeEditor = () => {
-    if (edit?.saving) {
-      toast.info(t("Saving…"));
-      return;
-    }
-    if (hasPendingChanges && !window.confirm(t("Discard unsaved changes?"))) return;
-    dispatch({ type: "editorClosed" });
+      .workspaceRead(e.path)
+      .then((f) => dispatch({ type: "fileOpened", file: f }))
+      .catch((err) => toast.error(t("Failed to open file: {error}", { error: (err as Error).message })));
   };
 
   const saveFile = () => {
-    if (!edit?.dirty || edit.saving) return;
-    const snapshot = { content: edit.content };
-    dispatch({ type: "saveStarted", snapshot });
+    if (!edit) return;
+    dispatch({ type: "saveStarted" });
     api
-      .workspaceWrite(edit.file.path, snapshot.content)
+      .workspaceWrite(edit.file.path, edit.content)
       .then(() => {
-        dispatch({ type: "saveSucceeded", snapshot });
-        refresh();
+        toast.success(t("Saved"));
+        dispatch({ type: "saveSucceeded" });
+        load(path);
       })
       .catch((err) => {
         toast.error(t("Save failed: {error}", { error: (err as Error).message }));
-        dispatch({ type: "saveFailed", snapshot });
+        dispatch({ type: "saveFailed" });
       });
   };
 
@@ -168,7 +152,7 @@ export default function WorkspacePage() {
       .workspaceDelete(e.path)
       .then(() => {
         toast.success(t("Deleted"));
-        refresh();
+        load(path);
       })
       .catch((err) => toast.error(t("Delete failed: {error}", { error: (err as Error).message })));
   };
@@ -179,7 +163,7 @@ export default function WorkspacePage() {
       .workspaceUpload(path, Array.from(files))
       .then((r) => {
         toast.success(t("Uploaded {count} files", { count: r.uploaded }));
-        refresh();
+        load(path);
       })
       .catch((err) => toast.error(t("Upload failed: {error}", { error: (err as Error).message })))
       .finally(() => {
@@ -195,14 +179,13 @@ export default function WorkspacePage() {
       .workspaceMkdir(target)
       .then(() => {
         toast.success(t("Directory created"));
-        dispatch({ type: "directoryCreated", mkdir });
-        refresh();
+        dispatch({ type: "directoryCreated" });
+        load(path);
       })
       .catch((err) => toast.error(t("Create failed: {error}", { error: (err as Error).message })));
   };
 
   const view = edit && sheetView(edit.file);
-  const syncStatus = edit?.dirty ? t("Unsaved changes") : t("In sync");
 
   return (
     <div className="flex flex-col gap-4">
@@ -233,7 +216,7 @@ export default function WorkspacePage() {
           <Button variant="outline" size="sm" onClick={() => uploadRef.current?.click()}>
             <UploadIcon /> {t("Upload")}
           </Button>
-          <Button variant="ghost" size="icon" className="size-8" onClick={refresh} title={t("Refresh")}>
+          <Button variant="ghost" size="icon" className="size-8" onClick={() => load(path)} title={t("Refresh")}>
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} />
           </Button>
           <input ref={uploadRef} type="file" multiple className="hidden" onChange={(e) => doUpload(e.target.files)} />
@@ -252,23 +235,12 @@ export default function WorkspacePage() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {directory?.status === "failed" ? (
+              {entries.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={4} className="py-10 text-center text-sm">
-                    <p role="alert">{t("Failed to read directory: {error}", { error: directory.error })}</p>
-                    <Button className="mt-2" size="sm" variant="outline" onClick={refresh}>
-                      {t("Retry")}
-                    </Button>
+                  <TableCell colSpan={4} className="text-muted-foreground py-10 text-center text-sm">
+                    {loading ? t("Loading…") : t("Empty directory")}
                   </TableCell>
                 </TableRow>
-              ) : (
-                entries.length === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={4} className="text-muted-foreground py-10 text-center text-sm">
-                      {loading ? t("Loading…") : t("Empty directory")}
-                    </TableCell>
-                  </TableRow>
-                )
               )}
               {entries.map((e) => (
                 <TableRow key={e.path}>
@@ -300,7 +272,13 @@ export default function WorkspacePage() {
                           size="icon"
                           className="size-7"
                           title={t("Download")}
-                          onClick={() => downloadFile(e.path)}
+                          onClick={() =>
+                            api
+                              .workspaceDownload(e.path)
+                              .catch((err) =>
+                                toast.error(t("Download failed: {error}", { error: (err as Error).message })),
+                              )
+                          }
                         >
                           <DownloadIcon className="size-3.5" />
                         </Button>
@@ -324,7 +302,7 @@ export default function WorkspacePage() {
       </Card>
 
       {/* File view / edit */}
-      <Sheet open={edit !== null} onOpenChange={(open) => !open && closeEditor()}>
+      <Sheet open={edit !== null} onOpenChange={(o) => !o && dispatch({ type: "editorClosed" })}>
         <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 data-[side=right]:sm:max-w-2xl">
           {edit && (
             <>
@@ -385,14 +363,14 @@ export default function WorkspacePage() {
                     </TabsContent>
                   </Tabs>
                   <SheetFooter className="flex-row items-center justify-between border-t p-3">
-                    <span role="status" className="text-muted-foreground text-xs">
-                      {edit.saving ? t("Saving…") : syncStatus}
+                    <span className="text-muted-foreground text-xs">
+                      {edit.dirty ? t("Unsaved changes") : t("In sync")}
                     </span>
                     <div className="flex gap-2">
-                      <Button variant="outline" onClick={() => downloadFile(edit.file.path)}>
+                      <Button variant="outline" onClick={() => api.workspaceDownload(edit.file.path)}>
                         <DownloadIcon /> {t("Download")}
                       </Button>
-                      <Button onClick={saveFile} disabled={!edit.dirty || edit.saving !== null}>
+                      <Button onClick={saveFile} disabled={!edit.dirty || edit.saving}>
                         <SaveIcon /> {edit.saving ? t("Saving…") : t("Save")}
                       </Button>
                     </div>
